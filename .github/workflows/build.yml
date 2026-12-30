@@ -7,6 +7,7 @@ on:
         description: "Extra cargo flags (e.g. --all-features, or empty for lite)"
         default: "--all-features"
         required: false
+  pull_request:
 
 permissions:
   contents: read
@@ -17,6 +18,12 @@ permissions:
 env:
   RUSTFLAGS: -A linker-messages
 
+# Superseded pushes to the same branch cancel each other: the free tier is
+# metered in vCPU-minutes, so a stale run should not finish.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   linux-x86_64:
     runs-on: zipline-8vcpu
@@ -25,9 +32,8 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@v2
 
-
       - name: Build
-        run: cargo build --release ${{ inputs.features }}
+        run: cargo build --release ${{ inputs.features || '--all-features' }}
 
       - name: Package
         run: |
