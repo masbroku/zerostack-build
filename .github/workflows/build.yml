@@ -11,16 +11,20 @@ on:
 permissions:
   contents: read
 
+# `.cargo/config.toml` links x86_64-unknown-linux-gnu through mold, which the
+# runner does not ship. An exported RUSTFLAGS takes precedence over the config
+# file's `target.*.rustflags`, so pinning it here keeps the stock linker.
+env:
+  RUSTFLAGS: -A linker-messages
+
 jobs:
   linux-x86_64:
-    runs-on: ubuntu-latest
+    runs-on: zipline-8vcpu
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions-rust-lang/setup-rust-toolchain@v2
 
-      - name: Install mold
-        run: sudo apt-get update && sudo apt-get install -y mold
 
       - name: Build
         run: cargo build --release ${{ inputs.features }}
