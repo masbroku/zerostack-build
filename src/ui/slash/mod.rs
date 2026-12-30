@@ -330,6 +330,21 @@ pub async fn handle_compress(
     let keep_recent = ui.cfg.resolve_keep_recent_tokens();
     let max_tokens = ui.session.context_window.saturating_sub(reserve);
 
+    // Mechanical pruning first: it costs no provider call, so if it brings the
+    // session back under budget we skip summarization entirely.
+    if auto && ui.cfg.resolve_prune_enabled() {
+        let saved = ui
+            .session
+            .prune_old_tool_results(keep_recent, crate::session::PRUNE_MIN_CHARS);
+        if saved > 0 && ui.session.effective_context_tokens() <= max_tokens {
+            renderer.write_line(
+                &format!("pruned old tool output (saved ~{saved} tokens)"),
+                C_AGENT,
+            )?;
+            return Ok(());
+        }
+    }
+
     // Auto-compaction only makes sense when actually over budget; manual
     // /compress is the user's explicit intent, so it skips the budget gate and
     // proceeds regardless of how full the context is.

@@ -11,6 +11,11 @@ pub const TOOL_RESULT_HEAD_CHARS: usize = 4_000;
 pub const TOOL_RESULT_TAIL_CHARS: usize = 8_000;
 pub const TOOL_RESULT_SAVE_THRESHOLD: usize = TOOL_RESULT_HEAD_CHARS + TOOL_RESULT_TAIL_CHARS;
 
+/// Minimum size (chars) a tool result must have before mechanical pruning
+/// replaces it. Smaller results are cheap to keep and often hold the actual
+/// answer the model still needs.
+pub const PRUNE_MIN_CHARS: usize = 500;
+
 /// Number of characters shown for a session id in listings and messages.
 pub const SHORT_ID_CHARS: usize = 8;
 
@@ -829,6 +834,54 @@ impl Session {
         // `/redo` would splice the uncompacted messages back in. Drop it.
         self.rewind_undo = None;
         self.updated_at = CompactString::new(chrono::Utc::now().to_rfc3339());
+    }
+
+    /// Mechanical pruning: replace the content of tool results older than
+    /// `keep_recent` tokens with a short stub, without any provider call.
+    /// Returns the number of tokens saved (0 when nothing was prunable).
+    ///
+    /// This is the cheap first line of defence, run before LLM-summarizing
+    /// compaction. It is lossy by design — only tool *results* are touched, so
+    /// the user/assistant conversation stays intact — and it keeps the overflow
+    /// file path in the stub whenever the result was already spilled to disk.
+    pub fn prune_old_tool_results(&mut self, keep_recent: u64, min_chars: usize) -> u64 {
+        let cut = Self::select_compaction_cut(&self.messages, keep_recent);
+        if cut == 0 {
+            return 0;
+        }
+        let mut saved = 0u64;
+        for msg in self.messages[..cut].iter_mut() {
+            if msg.role != MessageRole::ToolResult {
+                continue;
+            }
+            let chars = msg.content.chars().count();
+            if chars < min_chars {
+                continue;
+            }
+            let stub = match &msg.tool {
+                Some(ToolRecord::Result {
+                    full_output_path: Some(path),
+                    ..
+                }) => format!(
+                    "[pruned: {chars} chars of earlier tool output elided; full output at {path}]"
+                ),
+                _ => format!("[pruned: {chars} chars of earlier tool output elided]"),
+            };
+            let stub_tokens = Self::estimate_tokens(&stub);
+            saved = saved.saturating_add(msg.estimated_tokens.saturating_sub(stub_tokens));
+            msg.content = CompactString::from(stub);
+            msg.estimated_tokens = stub_tokens;
+        }
+        if saved == 0 {
+            return 0;
+        }
+        self.total_estimated_tokens = self.messages.iter().map(|m| m.estimated_tokens).sum();
+        // Pruned messages may sit before the calibration anchor, which counts
+        // only `messages[calibrated_msg_count..]`. Drop the anchor; the next
+        // completed turn re-establishes it.
+        self.reset_calibration();
+        self.updated_at = CompactString::new(chrono::Utc::now().to_rfc3339());
+        saved
     }
 
     /// Make a session parsed from an imported file safe to adopt: give it a
