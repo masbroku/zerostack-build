@@ -28,7 +28,7 @@ jobs:
   linux-x86_64:
     runs-on: zipline-8vcpu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v2
 
@@ -40,7 +40,7 @@ jobs:
           tar czf zerostack-x86_64-unknown-linux-gnu.tar.gz -C target/release zerostack
           sha256sum zerostack-x86_64-unknown-linux-gnu.tar.gz
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: zerostack-x86_64-unknown-linux-gnu
           path: zerostack-x86_64-unknown-linux-gnu.tar.gz
@@ -49,7 +49,7 @@ jobs:
   test:
     runs-on: zipline-8vcpu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions-rust-lang/setup-rust-toolchain@v2
 
