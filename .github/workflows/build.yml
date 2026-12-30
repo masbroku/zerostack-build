@@ -1,0 +1,37 @@
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      features:
+        description: "Extra cargo flags (e.g. --all-features, or empty for lite)"
+        default: "--all-features"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - name: Install mold
+        run: sudo apt-get update && sudo apt-get install -y mold
+
+      - name: Build
+        run: cargo build --release ${{ inputs.features }}
+
+      - name: Package
+        run: |
+          tar czf zerostack-x86_64-unknown-linux-gnu.tar.gz -C target/release zerostack
+          sha256sum zerostack-x86_64-unknown-linux-gnu.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zerostack-x86_64-unknown-linux-gnu
+          path: zerostack-x86_64-unknown-linux-gnu.tar.gz
+          retention-days: 7
