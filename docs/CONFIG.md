@@ -84,6 +84,7 @@ context_window: 128000
 reserve_tokens: 8192
 keep_recent_tokens: 10000
 compact_enabled: true
+prune_enabled: true
 mid_turn_compact_threshold: 0.80
 deny_repeated_reads: false
 default_prompt: code
@@ -138,6 +139,7 @@ context_window = 128000
 reserve_tokens = 8192
 keep_recent_tokens = 10000
 compact_enabled = true
+prune_enabled = true
 mid_turn_compact_threshold = 0.80
 edit_system = "similarity"
 default_prompt = "code"
