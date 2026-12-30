@@ -13,7 +13,7 @@ use crate::permission::ask::{AskReceiver, AskSender};
 use crate::permission::checker::{PermCheck, PermissionChecker};
 use crate::provider::{self, AnyClient};
 use crate::sandbox::Sandbox;
-use crate::session::{self, MessageRole, PromptRef, Session};
+use crate::session::{self, CompactionOutcome, MessageRole, PromptRef, Session};
 
 /// Async y/N prompt that does not block the tokio runtime.
 /// Uses `spawn_blocking` so `stdin.read_line` runs on the blocking pool.
@@ -1071,6 +1071,9 @@ impl Startup {
                 };
                 respawns += 1;
                 let Some(c) = ceiling.as_mut() else { break };
+                // What the relief did, so the continuation prompt can describe it
+                // accurately: only a summarized history has a recap to consult.
+                let mut relief = CompactionOutcome::Nothing;
                 match stop {
                     MidTurnStop::Compact { prompt_tokens } => {
                         let pct = prompt_tokens as f64 / session.context_window as f64 * 100.0;
@@ -1079,14 +1082,11 @@ impl Startup {
                         match compact_for_mid_turn(&self.client, &mut session, keep_recent, prune)
                             .await
                         {
-                            Ok(true) => {
-                                c.awaiting_relief = true;
-                                c.grace_calls = 0;
-                            }
-                            // Nothing to summarize: let the next call through.
-                            Ok(false) => {
-                                c.awaiting_relief = false;
-                                c.grace_calls = 1;
+                            Ok(outcome) => {
+                                relief = outcome;
+                                let relieved = outcome != CompactionOutcome::Nothing;
+                                c.awaiting_relief = relieved;
+                                c.grace_calls = if relieved { 0 } else { 1 };
                             }
                             Err(e) => {
                                 eprintln!("mid-turn compact error: {e}");
@@ -1118,13 +1118,11 @@ impl Startup {
                     .messages
                     .iter()
                     .any(|m| m.role == MessageRole::User && m.content.contains(msg.as_str()));
+                let continue_prompt = crate::ui::mid_turn_continue_prompt(relief);
                 prompt = if task_kept {
-                    crate::ui::MID_TURN_CONTINUE_PROMPT.to_string()
+                    continue_prompt.to_string()
                 } else {
-                    format!(
-                        "{}\n\n[Original task]\n{msg}",
-                        crate::ui::MID_TURN_CONTINUE_PROMPT
-                    )
+                    format!("{continue_prompt}\n\n[Original task]\n{msg}")
                 };
             }
             if !self.cli.no_session {
@@ -1311,23 +1309,24 @@ pub(crate) fn record_print_outcome(
     );
 }
 
-/// Mid-turn relief for a headless run: summarizes everything older than
-/// `keep_recent` tokens, halving that budget until there is something to
-/// summarize. Unlike the between-turn gate there is no budget check, since the
-/// provider just reported the prompt is over the ceiling. Returns `false` only
-/// when the session has no messages to summarize.
+/// Mid-turn relief for a headless run: stubs out old tool results, then
+/// summarizes everything older than `keep_recent` tokens, halving that budget
+/// until there is something to summarize. Unlike the between-turn gate there is
+/// no budget check, since the provider just reported the prompt is over the
+/// ceiling. The returned [`CompactionOutcome`] says which of the two ran, so the
+/// caller can describe it accurately in the continuation prompt.
 pub(crate) async fn compact_for_mid_turn(
     client: &AnyClient,
     session: &mut Session,
     keep_recent: u64,
     prune: bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<CompactionOutcome> {
     // Mechanical pruning first: it costs no provider call, so it is strictly
     // cheaper than summarizing. Pruning is idempotent, so a call that is still
     // over the ceiling afterwards falls through to summarization on the next
     // stop, once there is nothing left to stub.
     if prune && session.prune_old_tool_results(keep_recent, crate::session::PRUNE_MIN_CHARS) > 0 {
-        return Ok(true);
+        return Ok(CompactionOutcome::Pruned);
     }
     // The provider just said the prompt is over the ceiling, so relief beats
     // keeping `keep_recent` verbatim: halve the kept budget until something
@@ -1341,7 +1340,7 @@ pub(crate) async fn compact_for_mid_turn(
         keep /= 2;
     };
     if cut_idx == 0 {
-        return Ok(false);
+        return Ok(CompactionOutcome::Nothing);
     }
     let previous_summary = session.compactions.last().map(|c| c.summary.to_string());
     let summary = client
@@ -1363,5 +1362,5 @@ pub(crate) async fn compact_for_mid_turn(
         Some(cut_idx),
     );
     session.compress(summary, cut_idx, tokens_before);
-    Ok(true)
+    Ok(CompactionOutcome::Summarized)
 }

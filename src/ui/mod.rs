@@ -42,7 +42,7 @@ use crate::permission::ask::AskReceiver;
 use crate::permission::checker::PermCheck;
 use crate::permission::{self, SecurityMode};
 use crate::provider::AnyAgent;
-use crate::session::{MessageRole, PromptRef, Session};
+use crate::session::{CompactionOutcome, MessageRole, PromptRef, Session};
 use crate::ui::event_handler::ensure_agent;
 #[cfg(feature = "advisor")]
 use crate::ui::events::sanitize_output;
@@ -667,15 +667,45 @@ pub(crate) async fn start_main_run(
 /// Continuation prompt injected after a mid-turn compaction. Hardcoded as a
 /// `const` rather than a `prompts/*.md` file: every `.md` under `prompts/` is
 /// loaded as a selectable mode, so a file here would pollute the prompt picker.
-/// Acknowledging the compaction is deliberate — it frames the summary as "what
-/// I already did," not as new user instructions. The narrow-tool-calls line is
-/// always present because any mid-turn fire means the configured ceiling was
-/// hit, so the urgency always applies.
+///
+/// One variant per [`CompactionOutcome`], because the recap the model is told to
+/// consult only exists in the summarized case. Acknowledging the relief is
+/// deliberate — it frames the recap as "what I already did," not as new user
+/// instructions. The narrow-tool-calls line is always present because any
+/// mid-turn fire means the configured ceiling was hit, so the urgency always
+/// applies.
 pub(crate) const MID_TURN_CONTINUE_PROMPT: &str = "[Context was compacted to save space; \
 the full prior history is in the system summary above.]\n\nContinue with the \
 user's original task. Do not redo work already completed per the summary; focus \
 on what remains. Context was tight, so prefer narrower follow-up tool calls over \
 wide ones until pressure subsides.";
+
+/// [`MID_TURN_CONTINUE_PROMPT`] for a relief that only stubbed old tool output:
+/// there is no summary, but each stub names the file holding the full text.
+pub(crate) const MID_TURN_PRUNED_CONTINUE_PROMPT: &str = "[Context was tight; earlier tool \
+output was trimmed to save space. The full text of each trimmed result is still on \
+disk at the path named in its stub.]\n\nContinue with the user's original task. Do \
+not redo work already completed; re-read a stub's file if you need that detail \
+again. Context was tight, so prefer narrower follow-up tool calls over wide ones \
+until pressure subsides.";
+
+/// [`MID_TURN_CONTINUE_PROMPT`] for a relief that changed nothing: the history is
+/// intact, and the pressure was shed by restarting the turn without its in-flight
+/// tool output.
+pub(crate) const MID_TURN_RESTART_CONTINUE_PROMPT: &str = "[Context was tight; the turn was \
+restarted to shed the in-flight tool output. The conversation history is \
+unchanged.]\n\nContinue with the user's original task. Do not redo work already \
+completed; focus on what remains. Context was tight, so prefer narrower follow-up \
+tool calls over wide ones until pressure subsides.";
+
+/// The continuation prompt matching what the relief actually did.
+pub(crate) fn mid_turn_continue_prompt(outcome: CompactionOutcome) -> &'static str {
+    match outcome {
+        CompactionOutcome::Summarized => MID_TURN_CONTINUE_PROMPT,
+        CompactionOutcome::Pruned => MID_TURN_PRUNED_CONTINUE_PROMPT,
+        CompactionOutcome::Nothing => MID_TURN_RESTART_CONTINUE_PROMPT,
+    }
+}
 
 /// Mid-turn auto-compaction (PR H). Invoked when real provider prompt pressure
 /// (`CompletionCall` usage / context window) crosses
@@ -747,11 +777,24 @@ pub(crate) async fn mid_turn_compact_and_respawn(
     )?;
 
     // 3. Compact the session (no-op if its text history is under the limit).
-    let compress_result =
-        handle_compress(None, true, &mut run.agent, renderer, ui, slash.reasoning).await;
-    if let Err(e) = compress_result {
-        renderer.write_line(&format!("mid-turn compact error: {}", e), C_ERROR)?;
-    }
+    // The outcome picks the continuation prompt: only a summarized history has
+    // a recap for the model to consult.
+    let outcome = match handle_compress(
+        None,
+        true,
+        &mut run.agent,
+        renderer,
+        ui,
+        slash.reasoning,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            renderer.write_line(&format!("mid-turn compact error: {}", e), C_ERROR)?;
+            CompactionOutcome::Nothing
+        }
+    };
 
     // 4. Respawn on the compacted history with the continuation prompt.
     ensure_agent(&mut run.agent, ui, slash.reasoning).await;
@@ -762,7 +805,7 @@ pub(crate) async fn mid_turn_compact_and_respawn(
         .unwrap()
         .clone()
         .spawn_runner(
-            crate::agent::runner::UserPrompt::text(MID_TURN_CONTINUE_PROMPT),
+            crate::agent::runner::UserPrompt::text(mid_turn_continue_prompt(outcome)),
             history,
             ui.cfg.retry.clone(),
             #[cfg(feature = "hooks")]

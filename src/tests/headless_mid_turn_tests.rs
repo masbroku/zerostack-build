@@ -17,6 +17,7 @@ use serde::Deserialize;
 use crate::agent::runner::{MidTurnCeiling, MidTurnStop, run_print, run_print_with_ceiling};
 use crate::agent::tools::ToolError;
 use crate::retry::RetryConfig;
+use crate::session::CompactionOutcome;
 use crate::tests::fake_model::{FakeModel, MockCompletionModel, MockStreamEvent};
 
 #[derive(Debug, Deserialize)]
@@ -237,4 +238,27 @@ async fn no_ceiling_keeps_historical_behavior() {
     assert_eq!(outcome.mid_turn_stop, None);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(outcome.response.contains("done"));
+}
+
+/// The continuation prompt must match what the relief actually did: telling the
+/// model to consult "the system summary above" when only pruning ran points it
+/// at a recap that was never written.
+#[test]
+fn continue_prompt_matches_the_relief_that_ran() {
+    let summarized = crate::ui::mid_turn_continue_prompt(CompactionOutcome::Summarized);
+    let pruned = crate::ui::mid_turn_continue_prompt(CompactionOutcome::Pruned);
+    let restarted = crate::ui::mid_turn_continue_prompt(CompactionOutcome::Nothing);
+
+    assert!(summarized.contains("system summary"));
+    assert!(!pruned.contains("summary"));
+    assert!(!restarted.contains("summary"));
+    // Pruning leaves the full text reachable, so point at the stub's file.
+    assert!(pruned.contains("stub"));
+    // A restart changes nothing, so say so rather than implying a rewrite.
+    assert!(restarted.contains("unchanged"));
+
+    // All three keep the shared tail that asks for narrower calls.
+    for prompt in [summarized, pruned, restarted] {
+        assert!(prompt.contains("narrower follow-up tool calls"));
+    }
 }

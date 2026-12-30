@@ -116,6 +116,21 @@ pub struct Compaction {
     pub created_at: CompactString,
 }
 
+/// What a compaction attempt actually did. The three cases are told apart
+/// because only [`Summarized`](Self::Summarized) leaves a summary message in
+/// the history: the continuation prompt injected after a mid-turn relief must
+/// not tell the model to consult a summary that was never written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionOutcome {
+    /// Nothing was old enough to touch, so the history is unchanged.
+    Nothing,
+    /// Old tool results were stubbed out. No provider call was made, and the
+    /// full text of each one is still on disk at the path named in its stub.
+    Pruned,
+    /// Messages were replaced by a model-written summary.
+    Summarized,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PermissionAllowEntry {
     pub tool: CompactString,
