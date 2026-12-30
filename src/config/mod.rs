@@ -84,6 +84,13 @@ pub struct Config {
     // --- End subagent limits ---
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_enabled: Option<bool>,
+    /// Mechanical pruning: before falling back to an LLM-summarizing
+    /// compaction, replace the content of tool results older than
+    /// `keep_recent_tokens` with a short stub. Costs no provider call and is
+    /// lossy by design; the overflow file path is carried into the stub when
+    /// one exists, so the full output stays reachable. Defaults to `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prune_enabled: Option<bool>,
     /// Opt-in mid-turn compaction threshold, as a fraction of the context
     /// window (0.0–1.0) of real provider prompt pressure. `None` (default)
     /// disables mid-turn compaction entirely; the agent only compacts between
@@ -405,6 +412,14 @@ impl Config {
 
     pub fn resolve_compact_enabled(&self) -> bool {
         self.compact_enabled.unwrap_or(false)
+    }
+
+    /// Whether mechanical pruning may run before LLM-summarizing compaction.
+    /// On by default: it is free, and it only ever touches tool results that
+    /// are already older than `keep_recent_tokens` and only once the session
+    /// is over budget.
+    pub fn resolve_prune_enabled(&self) -> bool {
+        self.prune_enabled.unwrap_or(true)
     }
 
     /// Mid-turn compaction pressure threshold as a fraction of the context

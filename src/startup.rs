@@ -1075,7 +1075,10 @@ impl Startup {
                     MidTurnStop::Compact { prompt_tokens } => {
                         let pct = prompt_tokens as f64 / session.context_window as f64 * 100.0;
                         eprintln!("mid-turn context relief, compacting (at {pct:.0}%)...");
-                        match compact_for_mid_turn(&self.client, &mut session, keep_recent).await {
+                        let prune = self.cfg.resolve_prune_enabled();
+                        match compact_for_mid_turn(&self.client, &mut session, keep_recent, prune)
+                            .await
+                        {
                             Ok(true) => {
                                 c.awaiting_relief = true;
                                 c.grace_calls = 0;
@@ -1317,7 +1320,15 @@ pub(crate) async fn compact_for_mid_turn(
     client: &AnyClient,
     session: &mut Session,
     keep_recent: u64,
+    prune: bool,
 ) -> anyhow::Result<bool> {
+    // Mechanical pruning first: it costs no provider call, so it is strictly
+    // cheaper than summarizing. Pruning is idempotent, so a call that is still
+    // over the ceiling afterwards falls through to summarization on the next
+    // stop, once there is nothing left to stub.
+    if prune && session.prune_old_tool_results(keep_recent, crate::session::PRUNE_MIN_CHARS) > 0 {
+        return Ok(true);
+    }
     // The provider just said the prompt is over the ceiling, so relief beats
     // keeping `keep_recent` verbatim: halve the kept budget until something
     // is old enough to summarize (0 keeps nothing).

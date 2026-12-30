@@ -1,4 +1,6 @@
-use crate::session::{MessageRole, Session};
+use compact_str::CompactString;
+
+use crate::session::{MessageRole, PRUNE_MIN_CHARS, Session, SessionMessage, ToolRecord};
 
 #[test]
 fn estimate_tokens_empty() {
@@ -160,6 +162,81 @@ fn compaction_cut_zero_keep_recent_summarizes_all() {
 fn compaction_cut_single_message_is_kept() {
     let s = session_with_messages(1, 40); // 1 msg, 10 tokens
     assert_eq!(Session::select_compaction_cut(&s.messages, 5), 0);
+}
+
+// Helper: a session laid out as [user, big tool result, user, big tool result],
+// so `keep_recent = 15` puts the cut at index 3 and only the first tool result
+// falls in the prunable region.
+fn session_with_old_and_recent_tool_results() -> Session {
+    let mut s = Session::new("openai", "gpt-4", 128000, "");
+    s.add_message(MessageRole::User, &"u".repeat(40));
+    s.add_message(MessageRole::ToolResult, &"t".repeat(4000));
+    s.add_message(MessageRole::User, &"v".repeat(40));
+    s.add_message(MessageRole::ToolResult, &"w".repeat(4000));
+    s
+}
+
+#[test]
+fn prune_replaces_only_old_tool_results() {
+    let mut s = session_with_old_and_recent_tool_results();
+    let before = s.effective_context_tokens();
+
+    let saved = s.prune_old_tool_results(15, PRUNE_MIN_CHARS);
+
+    assert!(saved > 0, "pruning an old 4000-char result must save tokens");
+    assert!(s.messages[1].content.starts_with("[pruned:"));
+    // The recent tool result is inside keep_recent and must survive verbatim.
+    assert_eq!(s.messages[3].content.len(), 4000);
+    assert!(s.effective_context_tokens() < before);
+    // The conversation itself is never touched.
+    assert_eq!(s.messages[0].content.len(), 40);
+    assert_eq!(s.messages[2].content.len(), 40);
+}
+
+#[test]
+fn prune_skips_results_below_min_chars() {
+    let mut s = Session::new("openai", "gpt-4", 128000, "");
+    s.add_message(MessageRole::ToolResult, &"t".repeat(400));
+    s.add_message(MessageRole::User, &"u".repeat(40));
+
+    // keep_recent = 0 prunes everything prunable, so only the size gate can
+    // stop it.
+    assert_eq!(s.prune_old_tool_results(0, PRUNE_MIN_CHARS), 0);
+    assert_eq!(s.messages[0].content.len(), 400);
+}
+
+#[test]
+fn prune_is_noop_when_everything_is_recent() {
+    let mut s = Session::new("openai", "gpt-4", 128000, "");
+    s.add_message(MessageRole::ToolResult, &"t".repeat(4000));
+
+    assert_eq!(s.prune_old_tool_results(100_000, PRUNE_MIN_CHARS), 0);
+    assert_eq!(s.messages[0].content.len(), 4000);
+}
+
+#[test]
+fn prune_keeps_overflow_path_in_stub() {
+    let mut s = Session::new("openai", "gpt-4", 128000, "");
+    s.messages.push(SessionMessage {
+        role: MessageRole::ToolResult,
+        content: CompactString::from("x".repeat(4000)),
+        estimated_tokens: 1000,
+        tool: Some(ToolRecord::Result {
+            call_id: 1,
+            name: CompactString::from("bash"),
+            truncated: true,
+            full_output_path: Some(CompactString::from("/tmp/full-output.txt")),
+        }),
+        media: Vec::new(),
+    });
+    s.add_message(MessageRole::User, &"u".repeat(40));
+
+    assert!(s.prune_old_tool_results(0, PRUNE_MIN_CHARS) > 0);
+    assert!(
+        s.messages[0].content.contains("/tmp/full-output.txt"),
+        "the stub must keep the overflow path reachable: {}",
+        s.messages[0].content
+    );
 }
 
 #[test]

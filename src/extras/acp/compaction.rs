@@ -5,12 +5,12 @@ use rig::agent::{
     ModelTurnFinished, RequestPatch,
 };
 use rig::completion::Message;
-use rig::completion::message::{AssistantContent, ToolResultContent, UserContent};
+use rig::completion::message::{AssistantContent, ToolResult, ToolResultContent, UserContent};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::config::Config;
 use crate::provider::AnyClient;
-use crate::session::{MessageRole, Session, SessionMessage};
+use crate::session::{MessageRole, PRUNE_MIN_CHARS, Session, SessionMessage};
 
 use super::{ACP_COMPACT_INSTRUCTIONS, ACP_RECAP_HEADER, message_plain_text};
 
@@ -33,6 +33,7 @@ pub(super) struct LiveCompaction {
     window: u64,
     trigger: u64,
     keep_recent: u64,
+    prune_enabled: bool,
     initial_summary: Option<String>,
     notices: mpsc::UnboundedSender<UsageNotice>,
     progress: Arc<Mutex<Progress>>,
@@ -59,6 +60,7 @@ impl LiveCompaction {
             window,
             trigger: (window as f64 * threshold).round() as u64,
             keep_recent: cfg.resolve_keep_recent_tokens().min(window / 3),
+            prune_enabled: cfg.resolve_prune_enabled(),
             initial_summary,
             notices,
             progress: Arc::default(),
@@ -117,6 +119,23 @@ impl AgentHook for LiveCompaction {
             }
         }
         if progress.input_tokens >= self.trigger && event.history.len() > progress.cut {
+            // Mechanical pruning first: it costs no provider call, so it is
+            // strictly cheaper than summarizing. Pruning is idempotent, so a
+            // call that is still over the trigger afterwards falls through to
+            // summarization on the next stop, once nothing is left to stub.
+            if self.prune_enabled {
+                let (pruned, saved) =
+                    prune_history(event.history, event.prompt, self.keep_recent);
+                if saved > 0 {
+                    tracing::info!(
+                        saved,
+                        before_tokens = progress.input_tokens,
+                        "ACP pruned old tool output before the next model call"
+                    );
+                    self.notice(progress.input_tokens.saturating_sub(saved), "estimated");
+                    return CompletionCallAction::patch(RequestPatch::new().history(pruned));
+                }
+            }
             let mut kept = summarize_message(event.prompt).estimated_tokens;
             let mut cut = event.history.len();
             while cut > progress.cut && kept < self.keep_recent {
@@ -244,5 +263,161 @@ fn summarize_message(message: &Message) -> SessionMessage {
         content: text.into(),
         tool: None,
         media: Vec::new(),
+    }
+}
+
+/// Characters a tool result carries, used to decide whether stubbing it is
+/// worth the loss of detail.
+fn tool_result_chars(result: &ToolResult) -> usize {
+    result
+        .content
+        .iter()
+        .map(|block| match block {
+            ToolResultContent::Text(value) => value.text.chars().count(),
+            ToolResultContent::Json { value } => value.to_string().chars().count(),
+            ToolResultContent::Image(_) => 0,
+        })
+        .sum()
+}
+
+/// Mechanical pruning for the ACP path: replace the text of tool results older
+/// than `keep_recent` tokens with a short stub, without any provider call.
+///
+/// Returns the rewritten history and the tokens saved. `0` means nothing was
+/// prunable, in which case the history comes back unchanged.
+fn prune_history(
+    history: &[Arc<Message>],
+    prompt: &Message,
+    keep_recent: u64,
+) -> (Vec<Arc<Message>>, u64) {
+    // Same backward walk as the between-turn cut: everything the prompt plus
+    // the trailing messages do not reach is old enough to stub.
+    let mut kept = summarize_message(prompt).estimated_tokens;
+    let mut cut = history.len();
+    while cut > 0 && kept < keep_recent {
+        cut -= 1;
+        kept += summarize_message(&history[cut]).estimated_tokens;
+    }
+    if cut == 0 {
+        return (history.to_vec(), 0);
+    }
+
+    let mut pruned = history.to_vec();
+    for message in &mut pruned[..cut] {
+        // Only pay for the copy when a result in this message is big enough to
+        // stub; everything else keeps sharing its `Arc` with the original.
+        let Message::User { content } = message.as_ref() else {
+            continue;
+        };
+        if !content.iter().any(|item| {
+            matches!(item, UserContent::ToolResult(r) if tool_result_chars(r) >= PRUNE_MIN_CHARS)
+        }) {
+            continue;
+        }
+        let Message::User { content } = Arc::make_mut(message) else {
+            continue;
+        };
+        for item in content.iter_mut() {
+            let UserContent::ToolResult(result) = item else {
+                continue;
+            };
+            let chars = tool_result_chars(result);
+            if chars < PRUNE_MIN_CHARS {
+                continue;
+            }
+            result.content = vec![ToolResultContent::text(format!(
+                "[pruned: {chars} chars of earlier tool output elided]"
+            ))];
+        }
+    }
+
+    let before: u64 = history[..cut]
+        .iter()
+        .map(|m| summarize_message(m).estimated_tokens)
+        .sum();
+    let after: u64 = pruned[..cut]
+        .iter()
+        .map(|m| summarize_message(m).estimated_tokens)
+        .sum();
+    (pruned, before.saturating_sub(after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rig::completion::message::{CallId, ToolName, ToolResult};
+
+    fn tool_result(text: &str) -> Arc<Message> {
+        Arc::new(Message::tool_results(vec![ToolResult {
+            call: CallId::from_wire("call_1"),
+            name: ToolName::new("read").expect("test tool name is non-empty"),
+            content: vec![ToolResultContent::text(text)],
+            is_error: false,
+        }]))
+    }
+
+    fn prompt() -> Arc<Message> {
+        Arc::new(Message::user("next question"))
+    }
+
+    /// A message big enough that `keep_recent` stops before the tool result.
+    fn recent() -> Arc<Message> {
+        Arc::new(Message::user("y".repeat(400)))
+    }
+
+    #[test]
+    fn prune_stubs_old_tool_results() {
+        // 4000 chars ≈ 1000 tokens, well past the 500-char floor. `recent`
+        // alone covers a keep_recent of 100, so the cut lands after the result.
+        let history = vec![tool_result(&"x".repeat(4_000)), recent()];
+        let (pruned, saved) = prune_history(&history, &prompt(), 100);
+        assert!(saved > 0);
+        let text = summarize_message(&pruned[0]).content.to_string();
+        assert!(text.contains("[pruned: 4000 chars of earlier tool output elided]"));
+        assert!(!text.contains(&"x".repeat(100)));
+        // The recent prompt is untouched.
+        assert_eq!(
+            summarize_message(&pruned[1]).content,
+            summarize_message(&history[1]).content
+        );
+    }
+
+    #[test]
+    fn prune_is_noop_when_everything_is_recent() {
+        let history = vec![tool_result(&"x".repeat(4_000)), recent()];
+        let (pruned, saved) = prune_history(&history, &prompt(), 1_000_000);
+        assert_eq!(saved, 0);
+        assert_eq!(pruned.len(), history.len());
+        assert_eq!(
+            summarize_message(&pruned[0]).content,
+            summarize_message(&history[0]).content
+        );
+    }
+
+    #[test]
+    fn prune_skips_results_below_min_chars() {
+        let history = vec![tool_result(&"x".repeat(10)), recent()];
+        let (pruned, saved) = prune_history(&history, &prompt(), 100);
+        assert_eq!(saved, 0);
+        assert_eq!(
+            summarize_message(&pruned[0]).content,
+            summarize_message(&history[0]).content
+        );
+    }
+
+    #[test]
+    fn prune_leaves_assistant_messages_alone() {
+        let history = vec![
+            Arc::new(Message::assistant("y".repeat(4_000))),
+            tool_result(&"x".repeat(4_000)),
+            recent(),
+        ];
+        let (pruned, saved) = prune_history(&history, &prompt(), 100);
+        assert!(saved > 0);
+        assert_eq!(
+            summarize_message(&pruned[0]).content,
+            summarize_message(&history[0]).content
+        );
+        assert!(summarize_message(&pruned[1]).content.contains("[pruned:"));
     }
 }

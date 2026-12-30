@@ -888,6 +888,17 @@ impl Engine {
     ) -> anyhow::Result<()> {
         let keep_recent = self.cfg.resolve_keep_recent_tokens();
         let max_tokens = self.session.context_window.saturating_sub(self.reserve());
+        // Mechanical pruning first: it costs no provider call, so if it brings
+        // the session back under budget we skip summarization entirely.
+        if auto && self.cfg.resolve_prune_enabled() {
+            let saved = self
+                .session
+                .prune_old_tool_results(keep_recent, crate::session::PRUNE_MIN_CHARS);
+            if saved > 0 && self.session.effective_context_tokens() <= max_tokens {
+                sink.write_ok(format!("pruned old tool output (saved ~{saved} tokens)"));
+                return Ok(());
+            }
+        }
         if auto && self.session.effective_context_tokens() <= max_tokens {
             return Ok(());
         }

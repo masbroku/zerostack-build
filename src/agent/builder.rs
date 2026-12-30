@@ -141,11 +141,26 @@ pub fn build_preamble(context: &ContextFiles, reasoning_enabled: bool) -> String
     }
     let total_len = total_len + extra_files_len;
 
+    // Block order is cache-driven: everything identical across sessions and
+    // turns goes first, so a provider's automatic prefix cache (DeepSeek,
+    // OpenAI) and rig's Anthropic breakpoints match the longest possible
+    // prefix. Cwd-derived blocks (AGENTS.md, ARCHITECTURE.md, the memory
+    // block) and per-session blocks (/add files, SUFFIX.md) go last, because
+    // they differ between projects and would invalidate everything after them.
     let mut preamble = String::with_capacity(total_len);
+    // --- static ---
     preamble.push_str(reasoning_prefix);
     preamble.push_str(SYSTEM_PROMPT);
     preamble.push('\n');
     preamble.push_str(TODO_TOOLS_PROMPT);
+    #[cfg(feature = "memory")]
+    preamble.push_str(crate::agent::prompt::MEMORY_TOOLS_PROMPT);
+    // --- per-mode ---
+    if !context_prompt.is_empty() {
+        preamble.push_str("\n\n---\n\n");
+        preamble.push_str(context_prompt);
+    }
+    // --- cwd-derived ---
     if !context_agents.is_empty() {
         preamble.push_str("\n\n");
         preamble.push_str(context_agents);
@@ -155,23 +170,17 @@ pub fn build_preamble(context: &ContextFiles, reasoning_enabled: bool) -> String
         preamble.push_str("\n\n");
         preamble.push_str(context_architecture);
     }
-    if !context_prompt.is_empty() {
-        preamble.push_str("\n\n---\n\n");
-        preamble.push_str(context_prompt);
-    }
     if !cwd.is_empty() {
         preamble.push_str("\n\nCurrent working directory: ");
         preamble.push_str(&cwd);
     }
+    #[cfg(feature = "memory")]
+    crate::extras::memory::append_memory_block(&mut preamble, context.memory.as_deref());
+    // --- per-session ---
     for (header, truncated) in &extra_files_direct {
         preamble.push_str("\n\n---\n\n");
         preamble.push_str(header);
         preamble.push_str(truncated);
-    }
-    #[cfg(feature = "memory")]
-    {
-        crate::extras::memory::append_memory_block(&mut preamble, context.memory.as_deref());
-        preamble.push_str(crate::agent::prompt::MEMORY_TOOLS_PROMPT);
     }
     if let Some(s) = &suffix {
         preamble.push_str("\n\n---\n\n");
