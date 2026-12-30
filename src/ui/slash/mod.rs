@@ -30,7 +30,7 @@ use crate::permission::ask::AskSender;
 use crate::permission::checker::PermCheck;
 use crate::provider::{AnyAgent, AnyClient};
 use crate::sandbox::Sandbox;
-use crate::session::{MessageRole, Session};
+use crate::session::{CompactionOutcome, MessageRole, Session};
 use crate::ui::events::render_session;
 use crate::ui::input::InputEditor;
 use crate::ui::renderer::Renderer;
@@ -315,7 +315,7 @@ pub async fn handle_compress(
     renderer: &mut Renderer,
     ui: &mut UiContext<'_>,
     reasoning: Option<ReasoningLevel>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<CompactionOutcome> {
     // Mirror the auto-compaction trigger's reserve exactly (including memory's
     // effective_reserve) so the budget gate here can never disagree with the
     // gate that decided to call us.
@@ -332,16 +332,18 @@ pub async fn handle_compress(
 
     // Mechanical pruning first: it costs no provider call, so if it brings the
     // session back under budget we skip summarization entirely.
+    let mut pruned = false;
     if auto && ui.cfg.resolve_prune_enabled() {
         let saved = ui
             .session
             .prune_old_tool_results(keep_recent, crate::session::PRUNE_MIN_CHARS);
-        if saved > 0 && ui.session.effective_context_tokens() <= max_tokens {
+        pruned = saved > 0;
+        if pruned && ui.session.effective_context_tokens() <= max_tokens {
             renderer.write_line(
                 &format!("pruned old tool output (saved ~{saved} tokens)"),
                 C_AGENT,
             )?;
-            return Ok(());
+            return Ok(CompactionOutcome::Pruned);
         }
     }
 
@@ -349,7 +351,11 @@ pub async fn handle_compress(
     // /compress is the user's explicit intent, so it skips the budget gate and
     // proceeds regardless of how full the context is.
     if auto && ui.session.effective_context_tokens() <= max_tokens {
-        return Ok(());
+        return Ok(if pruned {
+            CompactionOutcome::Pruned
+        } else {
+            CompactionOutcome::Nothing
+        });
     }
 
     let cut_idx = crate::session::Session::select_compaction_cut(&ui.session.messages, keep_recent);
@@ -362,7 +368,11 @@ pub async fn handle_compress(
         if !auto {
             renderer.write_line("not enough conversation history to compact yet", C_AGENT)?;
         }
-        return Ok(());
+        return Ok(if pruned {
+            CompactionOutcome::Pruned
+        } else {
+            CompactionOutcome::Nothing
+        });
     }
 
     // Announce only once we know compression will actually run.
@@ -414,7 +424,7 @@ pub async fn handle_compress(
         C_AGENT,
     )?;
 
-    Ok(())
+    Ok(CompactionOutcome::Summarized)
 }
 
 pub async fn handle_slash(
